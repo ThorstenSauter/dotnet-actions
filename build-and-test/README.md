@@ -26,6 +26,22 @@ The whole solution is still built. The action writes the selected projects to a 
 `.build-and-test.slnf`, next to the solution file and runs `dotnet test` on it. A name that matches no project in the
 solution fails the action before the build.
 
+By default the action also creates the ASP.NET Core HTTPS development certificate and trusts it for the rest of the
+job, so tests can call services that serve HTTPS with it, e.g. .NET Aspire resources such as the Azure Cosmos DB
+emulator. Hosted runners have no trusted development certificate, and `dotnet dev-certs https --trust` doesn't run
+unattended on Windows and macOS, so the action trusts it per operating system:
+
+- **Linux:** `dotnet dev-certs https --trust`, which adds it to .NET's own root store and to
+  `~/.aspnet/dev-certs/trust` for OpenSSL-based clients (curl, git, ...). OpenSSL only reads that directory through
+  `SSL_CERT_DIR`, so the action sets `SSL_CERT_DIR` for the job's later steps, to that directory plus the one already
+  in `SSL_CERT_DIR` or else OpenSSL's default.
+- **Windows:** the machine's root store, which needs administrator rights.
+- **macOS:** the System keychain, through passwordless `sudo`.
+
+Hosted runners meet all three. Where trusting fails, e.g. on a self-hosted runner without those rights, the action
+warns and goes on. Set `trust-dev-certificate: 'false'` to skip it; on self-hosted runners the trusted certificate
+stays on the machine after the job.
+
 ## Requirements
 
 - Tests are run with `dotnet test --solution ... --coverage`, which requires the
@@ -62,6 +78,7 @@ All boolean inputs accept `true` or `false` (case-insensitive); any other value 
 | `coverage-settings`     | no       | `''`          | The path to a code coverage XML settings file. Empty uses the action's own settings, which leave out generated code.        |
 | `changed-lines-base`    | no       | `''`          | A git revision to report the coverage of changed lines against, e.g. `HEAD^1` on a pull request's merge commit.             |
 | `changed-lines-minimum` | no       | `''`          | The coverage of changed lines in percent (0-100) below which the action fails. Empty never fails.                           |
+| `trust-dev-certificate` | no       | `true`        | Whether to create and trust the ASP.NET Core HTTPS development certificate for the rest of the job.                         |
 
 ## Outputs
 
