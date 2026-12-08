@@ -4,7 +4,9 @@ description: >-
   it to a custom NuGet feed. It then builds the given solution with the given run configuration. As an optional step,
   which is enabled by default, it runs all tests, collects Cobertura code coverage and publishes a coverage summary to
   the job summary, leaving out generated code. It can also report the coverage of the lines changed since a base
-  revision. The tests can be narrowed to some of the solution's test projects or skip some of them.
+  revision. The tests can be narrowed to some of the solution's test projects or skip some of them. By default it also
+  creates and trusts the ASP.NET Core HTTPS development certificate, for tests that run services over HTTPS (e.g. .NET
+  Aspire resources).
 outputs:
   changed-lines-coverage:
     description: >-
@@ -76,6 +78,14 @@ inputs:
     description: 'The path to the .NET solution file. Defaults to the root directory'
     required: false
     default: '.'
+  trust-dev-certificate:
+    description: >-
+      Whether to create the ASP.NET Core HTTPS development certificate and trust it for the rest of the job. On Linux
+      it goes into .NET's root store and, for OpenSSL-based clients, into a directory added to `SSL_CERT_DIR`, which
+      is set for the job's later steps; on Windows it goes into the machine's root store and on macOS into the System
+      keychain, which needs administrator rights (as on hosted runners). Defaults to "true".
+    required: false
+    default: 'true'
   test-projects:
     description: >-
       Comma-separated list of project names (not paths) in the solution whose tests are run (e.g.,
@@ -100,6 +110,7 @@ runs:
         PLAYWRIGHT_PROJECTS: ${{ inputs.playwright-projects }}
         RUN_TESTS: ${{ inputs.run-tests }}
         TEST_PROJECTS: ${{ inputs.test-projects }}
+        TRUST_DEV_CERTIFICATE: ${{ inputs.trust-dev-certificate }}
       run: |
         normalize_bool() {
           local value
@@ -113,6 +124,7 @@ runs:
 
         normalize_bool install-playwright "$INSTALL_PLAYWRIGHT" install_playwright
         normalize_bool run-tests "$RUN_TESTS" run_tests
+        normalize_bool trust-dev-certificate "$TRUST_DEV_CERTIFICATE" trust_dev_certificate
 
         if [ -n "$NUGET_AUTH_TOKEN" ] && [ -z "$NUGET_FEED_URI" ]; then
           echo "::warning title=Unused input::'nuget-auth-token' is set but 'nuget-feed-uri' is empty; the token is ignored."
@@ -150,6 +162,63 @@ runs:
         source-url: ${{ inputs.nuget-feed-uri }}
       env:
         NUGET_AUTH_TOKEN: ${{ inputs.nuget-auth-token }}
+    # Runs before the build, so the trust is in place for everything the build and tests start.
+    - name: Trust the ASP.NET Core development certificate (Linux)
+      if: ${{ steps.inputs.outputs.trust-dev-certificate == 'true' && runner.os == 'Linux' }}
+      shell: bash
+      # Writes only SSL_CERT_DIR, built from HOME and the runner's own value, and rejects a line break in it.
+      run: | # zizmor: ignore[github-env]
+        # dev-certs adds the certificate to .NET's own root store and to a directory for OpenSSL-based clients (curl,
+        # git, ...), which OpenSSL only reads when SSL_CERT_DIR lists it. Setting SSL_CERT_DIR replaces OpenSSL's
+        # default directory, so that one has to be listed as well.
+        if [ -z "${SSL_CERT_DIR:-}" ]; then
+          openssl_dir=$(openssl version -d 2>/dev/null | sed -nE 's/^OPENSSLDIR: "(.*)"$/\1/p')
+          if [ -z "$openssl_dir" ] || [ ! -d "$openssl_dir/certs" ]; then
+            echo "::warning title=Development certificate not trusted::OpenSSL's certificate directory wasn't found, so SSL_CERT_DIR can't be set without dropping the system certificates."
+            dotnet dev-certs https
+            exit 0
+          fi
+          SSL_CERT_DIR="$openssl_dir/certs"
+        fi
+        # dev-certs exits with 4 (partial trust) unless SSL_CERT_DIR already lists its trust directory.
+        export SSL_CERT_DIR="$HOME/.aspnet/dev-certs/trust:$SSL_CERT_DIR"
+        dotnet dev-certs https --trust
+        # A line break would let the value set other variables.
+        case "$SSL_CERT_DIR" in
+          *$'\n'*|*$'\r'*) echo "::error title=Invalid SSL_CERT_DIR::SSL_CERT_DIR contains a line break."; exit 1 ;;
+        esac
+        echo "SSL_CERT_DIR=$SSL_CERT_DIR" >> "$GITHUB_ENV"
+    - name: Trust the ASP.NET Core development certificate (Windows)
+      if: ${{ steps.inputs.outputs.trust-dev-certificate == 'true' && runner.os == 'Windows' }}
+      shell: pwsh
+      run: |
+        # `dotnet dev-certs https --trust` would add the certificate to the user's root store, which asks for
+        # confirmation in a dialog. The machine's root store doesn't, but needs administrator rights.
+        dotnet dev-certs https
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        $certificate = Join-Path $env:RUNNER_TEMP 'aspnetcore-dev-certificate.crt'
+        dotnet dev-certs https --export-path $certificate --format Pem
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        try {
+          Import-Certificate -FilePath $certificate -CertStoreLocation Cert:\LocalMachine\Root -ErrorAction Stop | Out-Null
+        } catch {
+          Write-Output "::warning title=Development certificate not trusted::Adding it to the machine's root store failed (administrator rights needed): $($_.Exception.Message)"
+        } finally {
+          Remove-Item $certificate
+        }
+    - name: Trust the ASP.NET Core development certificate (macOS)
+      if: ${{ steps.inputs.outputs.trust-dev-certificate == 'true' && runner.os == 'macOS' }}
+      shell: bash
+      run: |
+        # `dotnet dev-certs https --trust` asks for a password to change the keychain's trust settings. With
+        # passwordless sudo, as on hosted runners, the System keychain takes it without asking.
+        dotnet dev-certs https
+        certificate="$RUNNER_TEMP/aspnetcore-dev-certificate.crt"
+        dotnet dev-certs https --export-path "$certificate" --format Pem
+        if ! sudo -n security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$certificate"; then
+          echo "::warning title=Development certificate not trusted::Adding it to the System keychain failed (passwordless sudo needed)."
+        fi
+        rm -f "$certificate"
     - name: Select test projects
       id: test-selection
       # Runs before the build so a misspelled project name fails fast.

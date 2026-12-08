@@ -38,6 +38,15 @@ actionlint only checks workflows; zizmor also audits `build-and-test/action.yml`
    fails) into step outputs. Later steps must gate on `steps.inputs.outputs.<name>`, never on raw `inputs.<name>`.
 2. `actions/setup-dotnet` with the SDK version from `global-json-file`. The NuGet feed is optional (an empty
    `source-url` is skipped).
+   - **Trust the ASP.NET Core development certificate** (on by default, `trust-dev-certificate`), one step per
+     `runner.os`, because `dotnet dev-certs https --trust` only runs unattended on Linux. Linux: `--trust` with
+     `SSL_CERT_DIR` already exported (dev-certs exits with 4, partial trust, otherwise), then written to `GITHUB_ENV`
+     as the trust directory plus the existing `SSL_CERT_DIR` or OpenSSL's `OPENSSLDIR/certs` (never the trust
+     directory alone, which would drop the system CAs). Windows: the PEM export (public certificate only) into
+     `Cert:\LocalMachine\Root`, since the user's root store shows a confirmation dialog. macOS: `sudo -n security
+     add-trusted-cert` into the System keychain. A failed trust warns instead of failing. CI checks it with
+     `DevCertificateTests` (.NET's chain build, on all three OSes) and `openssl verify` on Linux; on Linux .NET trusts
+     it through its own root store even without `SSL_CERT_DIR`, so only `openssl verify` covers that part.
    - **Select test projects** (`id: test-selection`, only when `test-projects` or `exclude-test-projects` is set and
      tests run): resolves `solution-path` to one `.sln`/`.slnx`, lists its projects with `dotnet sln list`, fails on a
      name that matches no project or a selection that leaves none, and writes `.build-and-test.slnf` next to the
@@ -98,7 +107,7 @@ is no stored API key input on purpose.
 ## CI and releases
 
 - `.github/workflows/ci.yml`: actionlint + zizmor, then runs `./build-and-test` against `tests/SelfTest.slnx` on
-  Ubuntu (x64 and arm64) and Windows (including a Playwright chromium E2E test), a test project selection run
+  Ubuntu (x64 and arm64), Windows and macOS (including a Playwright chromium E2E test), a test project selection run
   (`test-projects` and `exclude-test-projects` on Ubuntu arm64 and Windows, without browsers, so running
   `SelfTest.E2E` by mistake fails), a changed-lines run (Ubuntu arm64 and Windows) that rewrites `Calculator.cs`
   uncommitted and checks the report against `HEAD` (one covered, one uncovered line), plus a build-only run with
